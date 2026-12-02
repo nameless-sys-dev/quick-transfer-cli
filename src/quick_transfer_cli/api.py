@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import importlib.util
+import math
 import os
+from pathlib import Path
 import re
 import tempfile
-from dataclasses import dataclass
-from pathlib import Path
+import threading
 from typing import Callable
 
 import httpx
 
 
-CHUNK_SIZE = 1024 * 1024
+CHUNK_SIZE = 4 * 1024 * 1024          # 4 MiB I/O blocks
+MIN_PARALLEL_BYTES = 8 * 1024 * 1024  # Use multi-range streams at >= 8 MiB
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 16
+
 FILE_ID = re.compile(r"[0-9a-f]{32}")
 BYTE_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
 CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)")
@@ -128,20 +136,37 @@ class QuickTransferClient:
         base_url: str,
         *,
         transport: httpx.BaseTransport | None = None,
+        concurrency: int | None = None,
     ) -> None:
         self.base_url = normalize_base_url(base_url)
+        if concurrency is None:
+            self.concurrency = 1 if transport is not None else DEFAULT_CONCURRENCY
+        else:
+            self.concurrency = max(1, min(MAX_CONCURRENCY, concurrency))
+
+        use_http2 = (
+            transport is None
+            and importlib.util.find_spec("h2") is not None
+        )
+
         self._http = httpx.Client(
             base_url=self.base_url + "/",
             headers={
                 "Accept-Encoding": "identity",
-                "User-Agent": "quick-transfer-cli/0.1.0",
+                "User-Agent": "quick-transfer-cli/0.2.0",
             },
             timeout=httpx.Timeout(
                 connect=10.0,
                 read=120.0,
                 write=120.0,
-                pool=10.0,
+                pool=30.0,
             ),
+            limits=httpx.Limits(
+                max_connections=max(16, self.concurrency * 2),
+                max_keepalive_connections=max(8, self.concurrency * 2),
+                keepalive_expiry=60.0,
+            ),
+            http2=use_http2,
             # Do not forward deletion passwords through redirects.
             follow_redirects=False,
             transport=transport,
@@ -234,7 +259,7 @@ class QuickTransferClient:
         if not path.is_file():
             raise ValueError("Select an existing regular file.")
 
-        with path.open("rb") as source:
+        with path.open("rb", buffering=CHUNK_SIZE) as source:
             size = os.fstat(source.fileno()).st_size
             headers["Content-Length"] = str(size)
 
@@ -317,24 +342,56 @@ class QuickTransferClient:
         )
         self._expect(response, {204})
 
-    def download(
+    @staticmethod
+    def _validate_partial_headers(
+        response: httpx.Response,
+        byte_range: str,
+        raw_total: int | None,
+    ) -> tuple[str, int]:
+        content_range = response.headers.get("Content-Range", "")
+        match = CONTENT_RANGE.fullmatch(content_range)
+        if not match:
+            raise TransferError("Missing or invalid Content-Range.")
+
+        start, end = int(match[1]), int(match[2])
+        whole = match[3]
+
+        if end < start or (whole != "*" and end >= int(whole)):
+            raise TransferError("Invalid Content-Range bounds.")
+
+        expected_length = end - start + 1
+        if raw_total is not None and raw_total != expected_length:
+            raise TransferError("Content-Length disagrees with Content-Range.")
+
+        left, right = byte_range[6:].split("-")
+        if left and start != int(left):
+            raise TransferError("The server returned the wrong range offset.")
+        if left and right and end > int(right):
+            raise TransferError("The server returned too large a range.")
+        if not left and expected_length > int(right):
+            raise TransferError("The server returned too large a suffix.")
+
+        if whole != "*":
+            size = int(whole)
+            expected_start = int(left) if left else max(0, size - int(right))
+            expected_end = (
+                min(int(right), size - 1) if left and right else size - 1
+            )
+            if (start, end) != (expected_start, expected_end):
+                raise TransferError(
+                    "Content-Range does not match the requested range."
+                )
+
+        return content_range, expected_length
+
+    def _download_single(
         self,
         file_id: str,
         destination: Path,
-        byte_range: str | None = None,
-        *,
-        on_progress: ProgressCallback | None = None,
+        byte_range: str | None,
+        on_progress: ProgressCallback | None,
     ) -> DownloadResult:
-        """Replace destination only after a successful, complete transfer."""
-        file_id = self.resolve_id(file_id)
-        byte_range = normalize_range(byte_range)
         headers = {"Range": byte_range} if byte_range else {}
-
-        destination = Path(destination).expanduser()
-        if destination.is_dir():
-            raise ValueError("The destination must be a filename, not a directory.")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-
         temporary: Path | None = None
 
         try:
@@ -348,7 +405,9 @@ class QuickTransferClient:
                         "The server ignored the requested range. Nothing was saved."
                     )
                 if not byte_range and response.status_code != 200:
-                    raise TransferError("Unexpected partial response. Nothing was saved.")
+                    raise TransferError(
+                        "Unexpected partial response. Nothing was saved."
+                    )
 
                 if response.headers.get(
                     "Content-Encoding", "identity"
@@ -368,55 +427,18 @@ class QuickTransferClient:
 
                 content_range = None
                 if response.status_code == 206:
-                    content_range = response.headers.get("Content-Range", "")
-                    match = CONTENT_RANGE.fullmatch(content_range)
-                    if not match:
-                        raise TransferError("Missing or invalid Content-Range.")
-
-                    start, end = int(match[1]), int(match[2])
-                    whole = match[3]
-
-                    if end < start or (whole != "*" and end >= int(whole)):
-                        raise TransferError("Invalid Content-Range bounds.")
-
-                    expected_length = end - start + 1
-                    if total is not None and total != expected_length:
-                        raise TransferError(
-                            "Content-Length disagrees with Content-Range."
-                        )
-                    total = expected_length
-
-                    # Check the actual range against the requested range.
-                    left, right = byte_range[6:].split("-")
-                    if left and start != int(left):
-                        raise TransferError("The server returned the wrong range offset.")
-                    if left and right and end > int(right):
-                        raise TransferError("The server returned too large a range.")
-                    if not left and expected_length > int(right):
-                        raise TransferError("The server returned too large a suffix.")
-
-                    if whole != "*":
-                        size = int(whole)
-                        expected_start = (
-                            int(left) if left else max(0, size - int(right))
-                        )
-                        expected_end = (
-                            min(int(right), size - 1)
-                            if left and right
-                            else size - 1
-                        )
-                        if (start, end) != (expected_start, expected_end):
-                            raise TransferError(
-                                "Content-Range does not match the requested range."
-                            )
+                    assert byte_range is not None
+                    content_range, total = self._validate_partial_headers(
+                        response, byte_range, total
+                    )
 
                 written = 0
                 if on_progress:
                     on_progress(0, total)
 
-                # Same directory ensures os.replace stays on one filesystem.
                 with tempfile.NamedTemporaryFile(
                     mode="wb",
+                    buffering=CHUNK_SIZE,
                     prefix=".quick-transfer-",
                     suffix=".part",
                     dir=destination.parent,
@@ -440,11 +462,186 @@ class QuickTransferClient:
                             "The download was incomplete. Destination unchanged."
                         )
 
-            # The existing destination remains intact until this point.
             os.replace(temporary, destination)
             return DownloadResult(written, content_range)
 
         finally:
-            # Runs on HTTP errors, disk errors, and Ctrl+C.
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+    def _download_parallel(
+        self,
+        file_id: str,
+        destination: Path,
+        total: int,
+        workers: int,
+        on_progress: ProgressCallback | None,
+    ) -> DownloadResult:
+        temporary: Path | None = None
+        progress_lock = threading.Lock()
+        cancel_event = threading.Event()
+        total_written = 0
+
+        span = math.ceil(total / workers)
+        ranges: list[tuple[int, int]] = []
+        for idx in range(workers):
+            start = idx * span
+            if start >= total:
+                break
+            end = min(total - 1, start + span - 1)
+            ranges.append((start, end))
+
+        def fetch_segment(part_path: Path, start: int, end: int) -> int:
+            nonlocal total_written
+            expected_len = end - start + 1
+            range_str = f"bytes={start}-{end}"
+            segment_written = 0
+
+            with (
+                part_path.open("r+b", buffering=CHUNK_SIZE) as out,
+                self._http.stream(
+                    "GET",
+                    f"files/{file_id}",
+                    headers={"Range": range_str},
+                ) as response,
+            ):
+                self._expect(response, {206})
+                if response.headers.get(
+                    "Content-Encoding", "identity"
+                ).strip().lower() not in {"", "identity"}:
+                    raise TransferError(
+                        "The server applied content encoding despite "
+                        "Accept-Encoding: identity. Nothing was saved."
+                    )
+
+                raw_length = response.headers.get("Content-Length")
+                try:
+                    part_len = int(raw_length) if raw_length is not None else None
+                except ValueError:
+                    raise TransferError("Invalid response Content-Length.") from None
+
+                self._validate_partial_headers(response, range_str, part_len)
+                out.seek(start)
+
+                for chunk in response.iter_bytes(CHUNK_SIZE):
+                    if cancel_event.is_set():
+                        return segment_written
+                    chunk_len = len(chunk)
+                    segment_written += chunk_len
+                    if segment_written > expected_len:
+                        raise TransferError(
+                            "A parallel segment exceeded its advertised length."
+                        )
+                    out.write(chunk)
+
+                    with progress_lock:
+                        total_written += chunk_len
+                        if on_progress:
+                            on_progress(total_written, total)
+
+            if segment_written != expected_len:
+                raise TransferError(
+                    "A parallel download segment was incomplete. Destination unchanged."
+                )
+            return segment_written
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix=".quick-transfer-",
+                suffix=".part",
+                dir=destination.parent,
+                delete=False,
+            ) as output:
+                temporary = Path(output.name)
+                output.truncate(total)
+
+            if on_progress:
+                on_progress(0, total)
+
+            with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+                futures = [
+                    pool.submit(fetch_segment, temporary, start, end)
+                    for start, end in ranges
+                ]
+                try:
+                    for fut in as_completed(futures):
+                        fut.result()
+                except BaseException:
+                    cancel_event.set()
+                    for fut in futures:
+                        fut.cancel()
+                    raise
+
+            if total_written != total:
+                raise TransferError(
+                    "The download was incomplete. Destination unchanged."
+                )
+
+            os.replace(temporary, destination)
+            return DownloadResult(total_written, None)
+
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def download(
+        self,
+        file_id: str,
+        destination: Path,
+        byte_range: str | None = None,
+        *,
+        on_progress: ProgressCallback | None = None,
+        concurrency: int | None = None,
+    ) -> DownloadResult:
+        """Replace destination only after a successful, complete transfer."""
+        file_id = self.resolve_id(file_id)
+        byte_range = normalize_range(byte_range)
+
+        destination = Path(destination).expanduser()
+        if destination.is_dir():
+            raise ValueError("The destination must be a filename, not a directory.")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        workers = (
+            self.concurrency
+            if concurrency is None
+            else max(1, min(MAX_CONCURRENCY, concurrency))
+        )
+
+        # Probe with HEAD to parallelize large full-file downloads across ranges.
+        if byte_range is None and workers > 1:
+            head_resp = self._http.head(f"files/{file_id}")
+            self._expect(head_resp, {200})
+
+            accept_ranges = head_resp.headers.get("Accept-Ranges", "").lower()
+            encoding = head_resp.headers.get(
+                "Content-Encoding", "identity"
+            ).strip().lower()
+            raw_length = head_resp.headers.get("Content-Length")
+
+            try:
+                total = int(raw_length) if raw_length is not None else None
+            except ValueError:
+                total = None
+
+            if (
+                accept_ranges == "bytes"
+                and encoding in {"", "identity"}
+                and total is not None
+                and total >= MIN_PARALLEL_BYTES
+            ):
+                return self._download_parallel(
+                    file_id,
+                    destination,
+                    total,
+                    workers,
+                    on_progress,
+                )
+
+        return self._download_single(
+            file_id,
+            destination,
+            byte_range,
+            on_progress,
+        )
