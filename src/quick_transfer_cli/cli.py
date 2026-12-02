@@ -22,6 +22,8 @@ from rich.table import Table
 from rich.text import Text
 
 from .api import (
+    DEFAULT_CONCURRENCY,
+    MAX_CONCURRENCY,
     QuickTransferClient,
     TransferError,
     normalize_base_url,
@@ -60,6 +62,16 @@ def path_prompt(label: str, default: str | None = None) -> Path:
         raise ValueError("A file path is required.")
 
     return Path(value).expanduser()
+
+
+def default_concurrency() -> int:
+    raw = os.getenv("QUICK_TRANSFER_CONNECTIONS")
+    if raw:
+        try:
+            return max(1, min(MAX_CONCURRENCY, int(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_CONCURRENCY
 
 
 def default_server() -> str:
@@ -115,6 +127,7 @@ def make_progress() -> Progress:
         TransferSpeedColumn(),
         TimeRemainingColumn(),
         console=console,
+        refresh_per_second=12,
     )
 
 
@@ -258,6 +271,7 @@ def show_menu(api: QuickTransferClient) -> str:
         Panel(
             Text(
                 f"Server: {api.base_url}\n"
+                f"Parallel download streams: {api.concurrency} (files >= 8 MiB)\n"
                 "Downloads are public. Passwords protect deletion only."
             ),
             title="Quick Transfer",
@@ -298,6 +312,7 @@ def report_error(message: str, *, uncertain: bool = False) -> None:
 
 def main() -> None:
     api: QuickTransferClient | None = None
+    concurrency = default_concurrency()
     actions = {
         "1": upload_file,
         "2": download_file,
@@ -309,7 +324,10 @@ def main() -> None:
     console.print("[dim]Ctrl+C cancels an action; Ctrl+C at the menu exits.[/dim]")
 
     try:
-        api = QuickTransferClient(choose_server(default_server()))
+        api = QuickTransferClient(
+            choose_server(default_server()),
+            concurrency=concurrency,
+        )
 
         while True:
             choice = show_menu(api)
@@ -319,7 +337,8 @@ def main() -> None:
             try:
                 if choice == "5":
                     replacement = QuickTransferClient(
-                        choose_server(api.base_url)
+                        choose_server(api.base_url),
+                        concurrency=concurrency,
                     )
                     api.close()
                     api = replacement
